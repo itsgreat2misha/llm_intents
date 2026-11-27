@@ -777,6 +777,7 @@ SEARCH_STEP_ORDER = {
         lambda data: (
             data.get(CONF_PLACES_PROVIDER) == CONF_PLACES_PROVIDER_GOOGLE
             or data.get(CONF_GOOGLE_ROUTES_ENABLED)
+            or data.get(CONF_YOUTUBE_ENABLED)
         ),
         get_google_api_key_schema,
     ],

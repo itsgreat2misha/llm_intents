@@ -147,6 +147,13 @@ class EntityHistoryTool(BaseTool):
         }
     )
 
+    annotations = llm.ToolAnnotations(
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    )
+
     @staticmethod
     def format_result(state: State | dict[str, Any]) -> dict[str, Any]:
         """Format a state record into an LLM-friendly dict with human-readable timestamps."""
@@ -604,12 +611,13 @@ class EntityHistoryTool(BaseTool):
         last_state = remaining[-1] if remaining else start_state
 
         filtered = self._filter_unavailable(remaining)
+        deduplicated = self._deduplicate_consecutive(filtered)
 
-        if not filtered:
+        if not deduplicated:
             result = self._build_empty_result(start_state, last_state, results)
         else:
             result = self._build_result_with_stats(
-                start_state, filtered, last_state, results
+                start_state, deduplicated, last_state, results
             )
 
         # Durations are computed from the full sequence (including the
@@ -621,9 +629,9 @@ class EntityHistoryTool(BaseTool):
             result["stats"]["state_durations"] = durations
 
         # The time-weighted average uses the start record plus the
-        # filtered sequence — the same basis as the other summary stats.
+        # deduplicated sequence — the same basis as the other summary stats.
         time_weighted_avg = self._compute_time_weighted_average(
-            [start_state, *filtered], window_start, window_end
+            [start_state, *deduplicated], window_start, window_end
         )
         if time_weighted_avg is not None:
             result["stats"]["time_weighted_avg"] = time_weighted_avg
@@ -644,6 +652,18 @@ class EntityHistoryTool(BaseTool):
     def _filter_unavailable(self, states: list) -> list[State | dict[str, Any]]:
         """Remove unavailable/unknown records that add no useful context."""
         return [s for s in states if _state_value(s) not in ("unavailable", "unknown")]
+
+    def _deduplicate_consecutive(
+        self, states: list[State | dict[str, Any]]
+    ) -> list[State | dict[str, Any]]:
+        """Remove consecutive duplicate states — keep only the first of each run."""
+        if not states:
+            return []
+        deduplicated = [states[0]]
+        for s in states[1:]:
+            if _state_value(s) != _state_value(deduplicated[-1]):
+                deduplicated.append(s)
+        return deduplicated
 
     def _build_empty_result(
         self,

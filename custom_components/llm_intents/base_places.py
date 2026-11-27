@@ -18,6 +18,13 @@ class FindPlacesBaseTool(BaseTool):
 
     name = "find_places"
 
+    annotations = llm.ToolAnnotations(
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=True,
+    )
+
     description = (
         "Use this tool to search for places when the user requests or infers they are after any of the following information for a business or location:\n"
         "- Address\n"
@@ -40,7 +47,7 @@ class FindPlacesBaseTool(BaseTool):
         {
             vol.Required(
                 "query",
-                description="The place or location to search for",
+                description="The place or location to search for. Results are limited to places near the home, so searching a business type alone returns the nearby locations.",
             ): str,
         },
     )
