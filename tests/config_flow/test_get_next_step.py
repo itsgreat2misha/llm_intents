@@ -16,6 +16,7 @@ from custom_components.llm_intents.config_flow import (
     STEP_GOOGLE_ROUTES,
     STEP_HOME_CONTROL,
     STEP_KEENABLE,
+    STEP_OPENSTREETMAP_PLACES,
     STEP_SEARXNG,
     STEP_TAVILY,
     STEP_USER,
@@ -30,6 +31,7 @@ from custom_components.llm_intents.config_flow import (
     get_home_control_schema,
     get_keenable_schema,
     get_next_step,
+    get_openstreetmap_places_schema,
     get_searxng_schema,
     get_tavily_schema,
     get_weather_schema,
@@ -37,9 +39,11 @@ from custom_components.llm_intents.config_flow import (
 )
 from custom_components.llm_intents.const import (
     CONF_BASIC_UTILITIES_ENABLED,
-    CONF_GOOGLE_PLACES_ENABLED,
     CONF_GOOGLE_ROUTES_ENABLED,
     CONF_HOME_CONTROL_ENABLED,
+    CONF_PLACES_PROVIDER,
+    CONF_PLACES_PROVIDER_GOOGLE,
+    CONF_PLACES_PROVIDER_OPENSTREETMAP,
     CONF_SEARCH_PROVIDER,
     CONF_SEARCH_PROVIDER_BRAVE,
     CONF_SEARCH_PROVIDER_BRAVE_LLM,
@@ -98,10 +102,17 @@ class TestGetNextStepInitialConfigOrder:
                 (STEP_KEENABLE, get_keenable_schema),
             ),
             # Google Places enabled
+            # Google Places provider selected
             (
                 STEP_USER,
-                {CONF_GOOGLE_PLACES_ENABLED: True},
+                {CONF_PLACES_PROVIDER: CONF_PLACES_PROVIDER_GOOGLE},
                 (STEP_GOOGLE_API_KEY, get_google_api_key_schema),
+            ),
+            # OpenStreetMap Places provider selected
+            (
+                STEP_USER,
+                {CONF_PLACES_PROVIDER: CONF_PLACES_PROVIDER_OPENSTREETMAP},
+                (STEP_OPENSTREETMAP_PLACES, get_openstreetmap_places_schema),
             ),
             # Weather enabled
             (
@@ -154,7 +165,7 @@ class TestGetNextStepInitialConfigOrder:
         """Walk through all steps when every service is enabled."""
         config_data = {
             CONF_SEARCH_PROVIDER: CONF_SEARCH_PROVIDER_BRAVE,
-            CONF_GOOGLE_PLACES_ENABLED: True,
+            CONF_PLACES_PROVIDER: CONF_PLACES_PROVIDER_GOOGLE,
             CONF_GOOGLE_ROUTES_ENABLED: True,
             CONF_WIKIPEDIA_ENABLED: True,
             CONF_WEATHER_ENABLED: True,
@@ -187,13 +198,44 @@ class TestGetNextStepInitialConfigOrder:
         assert steps[-1] is None
         assert steps == [*expected_steps, None]
 
+    async def test_get_next_step_osm_after_google_section(
+        self, hass: HomeAssistant
+    ) -> None:
+        """
+        OpenStreetMap config comes after the whole Google section.
+
+        With the OpenStreetMap provider selected and Google Routes also
+        enabled, the Google API key step is followed by the Google
+        Routes step, and only then by the OpenStreetMap step.
+        """
+        config_data = {
+            CONF_PLACES_PROVIDER: CONF_PLACES_PROVIDER_OPENSTREETMAP,
+            CONF_GOOGLE_ROUTES_ENABLED: True,
+        }
+
+        expected_steps = [
+            (STEP_GOOGLE_API_KEY, get_google_api_key_schema),
+            (STEP_GOOGLE_ROUTES, get_google_routes_schema),
+            (STEP_OPENSTREETMAP_PLACES, get_openstreetmap_places_schema),
+        ]
+
+        steps: list[tuple[str, Callable] | None] = []
+        current_step: str = STEP_USER
+        while True:
+            result = get_next_step(current_step, config_data, INITIAL_CONFIG_STEP_ORDER)
+            steps.append(result)
+            if result is None:
+                break
+            current_step = result[0]
+
+        assert steps == [*expected_steps, None]
+
     async def test_get_next_step_some_services_disabled(
         self, hass: HomeAssistant
     ) -> None:
         """Walk through steps when some services are disabled."""
         config_data = {
             CONF_SEARCH_PROVIDER: CONF_SEARCH_PROVIDER_SEARXNG,
-            CONF_GOOGLE_PLACES_ENABLED: False,
             CONF_GOOGLE_ROUTES_ENABLED: False,
             CONF_WIKIPEDIA_ENABLED: True,
             CONF_WEATHER_ENABLED: False,
