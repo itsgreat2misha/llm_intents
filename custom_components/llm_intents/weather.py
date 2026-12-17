@@ -2,8 +2,10 @@
 
 import logging
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, tzinfo
+from http import HTTPStatus
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import voluptuous as vol
 from homeassistant.components.weather import WeatherEntityFeature
@@ -12,15 +14,79 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.llm import ToolResult
+from homeassistant.util import location as location_util
+from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .base_tool import BaseTool
 from .const import (
     CONF_DAILY_WEATHER_ENTITY,
     CONF_HOURLY_WEATHER_ENTITY,
+    CONF_WEATHER_BOTH_UNITS,
+    CONF_WEATHER_LOCAL_PLACE_RADIUS,
     CONF_WEATHER_TEMPERATURE_SENSOR,
+    SERVICE_DEFAULTS,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Open-Meteo endpoints, used for locations that have no weather entity.
+# Free for non-commercial use and requires no API key.
+OPEN_METEO_GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
+OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+
+# Several geocoding candidates are fetched so that a nearby match can be
+# preferred over a more populous namesake elsewhere in the world.
+GEOCODING_RESULT_COUNT = 10
+
+UNIT_CELSIUS = "celsius"
+UNIT_FAHRENHEIT = "fahrenheit"
+
+# The tool's `unit` argument values, mapped to Home Assistant's own constants.
+# The unit constant doubles as the symbol used when reporting a temperature.
+UNIT_ARG_TO_HA: dict[str, str] = {
+    UNIT_CELSIUS: UnitOfTemperature.CELSIUS,
+    UNIT_FAHRENHEIT: UnitOfTemperature.FAHRENHEIT,
+}
+
+# The same mapping inverted, for the Open-Meteo request parameter. Open-Meteo
+# returns temperatures in whichever unit it is asked for, so asking it for the
+# unit being reported in means its data never needs converting afterwards.
+HA_TO_UNIT_ARG: dict[str, str] = {
+    ha_unit: arg for arg, ha_unit in UNIT_ARG_TO_HA.items()
+}
+
+# WMO weather interpretation codes mapped to the same condition wording that
+# weather entities report. https://open-meteo.com/en/docs#weathervariables
+WMO_CONDITIONS: dict[int, str] = {
+    0: "clear",
+    1: "mainly clear",
+    2: "partly cloudy",
+    3: "cloudy",
+    45: "fog",
+    48: "depositing rime fog",
+    51: "light drizzle",
+    53: "moderate drizzle",
+    55: "dense drizzle",
+    56: "light freezing drizzle",
+    57: "dense freezing drizzle",
+    61: "slight rain",
+    63: "moderate rain",
+    65: "heavy rain",
+    66: "light freezing rain",
+    67: "heavy freezing rain",
+    71: "slight snowfall",
+    73: "moderate snowfall",
+    75: "heavy snowfall",
+    77: "snow grains",
+    80: "slight rain showers",
+    81: "moderate rain showers",
+    82: "violent rain showers",
+    85: "slight snow showers",
+    86: "heavy snow showers",
+    95: "thunderstorm",
+    96: "thunderstorm with slight hail",
+    99: "thunderstorm with heavy hail",
+}
 
 # Precipitation chance thresholds for friendly categorization
 PRECIPITATION_THRESHOLDS: dict[int, str] = {
@@ -73,39 +139,6 @@ def _format_percent(value: Any) -> str:
     return f"{round(float(value))}%"
 
 
-def _format_temperature(value: Any, unit: UnitOfTemperature) -> str:
-    """
-    Format a temperature with both Fahrenheit and Celsius values.
-
-    The value is assumed to be in the given unit; the other unit's value is
-    computed here so the LLM copies both instead of converting them itself.
-    """
-    temp = float(value)
-    if unit == UnitOfTemperature.CELSIUS:
-        return f"{round(temp)}°C ({round(temp * 9 / 5 + 32)}°F)"
-    return f"{round(temp)}°F ({round((temp - 32) * 5 / 9)}°C)"
-
-
-def _format_temperature_range(
-    low: Any,
-    high: Any,
-    unit: UnitOfTemperature,
-) -> str:
-    """Format a low/high temperature pair with both units."""
-    if low is None:
-        return _format_temperature(high, unit)
-    return f"{_format_temperature(low, unit)} - {_format_temperature(high, unit)}"
-
-
-def _temperature_formatter(unit: UnitOfTemperature) -> Callable[[Any], str]:
-    """Return a formatter rendering temperatures in both units."""
-
-    def format_temperature(value: Any) -> str:
-        return _format_temperature(value, unit)
-
-    return format_temperature
-
-
 class WeatherAttribute:
     """Represent a weather attribute."""
 
@@ -139,37 +172,126 @@ def _build_attributes(
     return output
 
 
-# WMO weather codes (Open-Meteo) mapped to Home Assistant condition strings
-WMO_CONDITIONS: dict[int, str] = {
-    0: "sunny",
-    1: "sunny",
-    2: "partlycloudy",
-    3: "cloudy",
-    45: "fog",
-    48: "fog",
-    51: "rainy",
-    53: "rainy",
-    55: "rainy",
-    56: "rainy",
-    57: "rainy",
-    61: "rainy",
-    63: "rainy",
-    65: "pouring",
-    66: "rainy",
-    67: "pouring",
-    71: "snowy",
-    73: "snowy",
-    75: "snowy",
-    77: "snowy",
-    80: "rainy",
-    81: "rainy",
-    82: "pouring",
-    85: "snowy",
-    86: "snowy",
-    95: "lightning",
-    96: "lightning-rainy",
-    99: "lightning-rainy",
-}
+def _at_index(values: list, index: int) -> Any:
+    """Return the value at an index, or None when the list does not reach it."""
+    return values[index] if index < len(values) else None
+
+
+def _report_units(
+    source_unit: str | None,
+    requested_unit: str | None,
+    both_units: bool,
+) -> list[str]:
+    """
+    Return the units a temperature is reported in, or none when unknown.
+
+    Single-unit output uses the requested unit, falling back to the unit the
+    source data is already in. Reporting both units leads with the one asked
+    for, else the source unit. Without a known unit to start from there is
+    nothing to label or convert, so the value is reported as-is.
+    """
+    primary = requested_unit or source_unit
+    if primary is None:
+        return []
+    if not both_units:
+        return [primary]
+    if primary == UnitOfTemperature.FAHRENHEIT:
+        return [UnitOfTemperature.FAHRENHEIT, UnitOfTemperature.CELSIUS]
+    return [UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT]
+
+
+def _convert_temperature(
+    temperature: float,
+    source_unit: str | None,
+    target_unit: str,
+) -> float:
+    """Convert a temperature into a unit, when its own unit is known."""
+    if source_unit is None or source_unit == target_unit:
+        return temperature
+    return TemperatureConverter.convert(temperature, source_unit, target_unit)
+
+
+def _format_temperature(
+    *,
+    value: float | str | None,
+    source_unit: str | None,
+    requested_unit: str | None,
+    both_units: bool = False,
+) -> str | int | None:
+    """
+    Render a temperature for the LLM.
+
+    Values are labelled with their unit symbol whenever the unit is known,
+    converting into the requested unit (or both units when configured) as
+    needed.
+    """
+    if value is None:
+        return None
+
+    temperature = float(value)
+    units = _report_units(source_unit, requested_unit, both_units)
+    if not units:
+        return round(temperature)
+
+    return " / ".join(
+        f"{round(_convert_temperature(temperature, source_unit, unit))}{unit}"
+        for unit in units
+    )
+
+
+def _format_temperature_range(
+    *,
+    high: float | str | None,
+    low: float | str | None,
+    source_unit: str | None,
+    requested_unit: str | None,
+    both_units: bool = False,
+) -> str | int | None:
+    """
+    Render a high and low temperature pair, as the daily forecast does.
+
+    When both units are reported, each unit gets its own complete range so a
+    low is never read against a high in the other unit.
+    """
+    units = _report_units(source_unit, requested_unit, both_units)
+    if high is None or len(units) <= 1:
+        high_text = _format_temperature(
+            value=high,
+            source_unit=source_unit,
+            requested_unit=requested_unit,
+        )
+        low_text = _format_temperature(
+            value=low,
+            source_unit=source_unit,
+            requested_unit=requested_unit,
+        )
+        if low_text is None:
+            return high_text
+        return f"{low_text} - {high_text}"
+
+    return " / ".join(
+        str(
+            _format_temperature_range(
+                high=high,
+                low=low,
+                source_unit=source_unit,
+                requested_unit=unit,
+            ),
+        )
+        for unit in units
+    )
+
+
+def _forecast_attributes() -> list[WeatherAttribute]:
+    """Build the attribute list shared by the forecast output formats."""
+    return [
+        WeatherAttribute(key="condition", name="General Condition", formatter=None),
+        WeatherAttribute(
+            key="precipitation_probability",
+            name="Chance of Precipitation",
+            formatter=_friendly_precipitation_chance,
+        ),
+    ]
 
 
 class WeatherForecastTool(BaseTool):
@@ -177,11 +299,9 @@ class WeatherForecastTool(BaseTool):
 
     name = "get_weather_forecast"
     description = (
-        "Use this tool to retrieve the current weather conditions and weather forecasts for this home, from now up until a week in advance.\n"
+        "Use this tool to retrieve weather forecasts from now up until a week in advance.\n"
         "Current conditions include temperature, feels-like temperature, humidity, wind, and pressure: use this tool for questions about current outdoor conditions instead of looking for a sensor.\n"
-        "All temperatures in the result are stated in both Fahrenheit and Celsius.\n"
         "If the user requests data for `tonight`, use the `today` argument.\n"
-        "For weather in another place, pass the `location` argument with the name of the place (for example 'Orlando'): current conditions and the forecast for that place are retrieved from Open-Meteo.\n"
         "Cannot be used to retrieve past or historic weather data: local sensor history can be queried via the device history tool."
     )
     prompt_description = None
@@ -207,8 +327,20 @@ class WeatherForecastTool(BaseTool):
             ),
             vol.Optional(
                 "location",
-                description="Name of another place to get the weather for, e.g. a city like 'Orlando'. Omit to get the weather for this home.",
+                description=(
+                    "Optional place name, such as a city or town, to retrieve the "
+                    "weather for. Omit this to use the local weather entities "
+                    "configured in Home Assistant."
+                ),
             ): str,
+            vol.Optional(
+                "unit",
+                description=(
+                    "Optional temperature unit to report in, when the user asks "
+                    "for one specifically. Omit this to use the configured "
+                    "weather entity's unit."
+                ),
+            ): vol.In([UNIT_CELSIUS, UNIT_FAHRENHEIT]),
         },
     )
 
@@ -220,9 +352,13 @@ class WeatherForecastTool(BaseTool):
     )
 
     @staticmethod
-    def _find_target_date(date_range: str) -> date | None:
+    def _find_target_date(
+        date_range: str,
+        now: datetime | None = None,
+    ) -> date | None:
         """Find our target date based on the input."""
-        now = datetime.now().astimezone()
+        if now is None:
+            now = datetime.now().astimezone()
 
         # Determine target date
         if date_range.lower() == "today":
@@ -291,11 +427,132 @@ class WeatherForecastTool(BaseTool):
         features = entity.attributes.get("supported_features", 0)
         return bool(features & WeatherEntityFeature.FORECAST_TWICE_DAILY)
 
+    def _get_current_conditions(
+        self,
+        entity_id: str | None,
+        requested_unit: str | None = None,
+    ) -> str | None:
+        """Build current conditions from a weather entity's state attributes."""
+        if not entity_id:
+            return None
+        entity = self.hass.states.get(entity_id)
+        if entity is None or entity.state in ("unknown", "unavailable"):
+            return None
+        data = dict(entity.attributes)
+        data["condition"] = entity.state
+        source_unit = data.get("temperature_unit")
+        if not isinstance(source_unit, str):
+            source_unit = self.hass.config.units.temperature_unit
+
+        def format_temperature(value: Any) -> str | int | None:
+            return _format_temperature(
+                value=value,
+                source_unit=source_unit,
+                requested_unit=requested_unit,
+                both_units=self._both_units,
+            )
+
+        current_attributes = [
+            WeatherAttribute(key="condition", name="General Condition", formatter=None),
+            WeatherAttribute(
+                key="temperature",
+                name="Temperature",
+                formatter=format_temperature,
+            ),
+            WeatherAttribute(
+                key="apparent_temperature",
+                name="Feels Like",
+                formatter=format_temperature,
+            ),
+            WeatherAttribute(
+                key="humidity", name="Humidity", formatter=_format_percent
+            ),
+            WeatherAttribute(
+                key="dew_point",
+                name="Dew Point",
+                formatter=format_temperature,
+            ),
+            WeatherAttribute(
+                key="wind_speed",
+                name="Wind Speed",
+                formatter=lambda v: round(float(v)),
+            ),
+            WeatherAttribute(
+                key="wind_gust_speed",
+                name="Wind Gusts",
+                formatter=lambda v: round(float(v)),
+            ),
+            WeatherAttribute(
+                key="pressure",
+                name="Pressure",
+                formatter=lambda v: round(float(v)),
+            ),
+        ]
+        lines = _build_attributes(current_attributes, data)
+        if not lines:
+            return None
+        return "\n".join(["- Time: current", *lines])
+
+    def _entity_temperature_unit(self, entity_id: str) -> str | None:
+        """
+        Return the unit a weather entity reports its temperatures in.
+
+        The forecast service converts entity data into this same unit, so it
+        is the unit the forecast values themselves are already in.
+        """
+        entity = self.hass.states.get(entity_id)
+        if entity is None:
+            return None
+        unit = entity.attributes.get("temperature_unit")
+        return unit if isinstance(unit, str) else None
+
+    @property
+    def _both_units(self) -> bool:
+        """Whether every temperature is reported in both celsius and fahrenheit."""
+        return bool(
+            self.config.get(
+                CONF_WEATHER_BOTH_UNITS,
+                SERVICE_DEFAULTS[CONF_WEATHER_BOTH_UNITS],
+            ),
+        )
+
+    def _configured_temperature_unit(self) -> str | None:
+        """Return the unit configured on the weather entities, if available."""
+        for key in (CONF_DAILY_WEATHER_ENTITY, CONF_HOURLY_WEATHER_ENTITY):
+            entity_id = self.config.get(key)
+            if entity_id:
+                unit = self._entity_temperature_unit(entity_id)
+                if unit in HA_TO_UNIT_ARG:
+                    return unit
+        sensor_id = self.config.get(CONF_WEATHER_TEMPERATURE_SENSOR)
+        if sensor_id:
+            sensor_state = self.hass.states.get(sensor_id)
+            if sensor_state is not None:
+                unit = sensor_state.attributes.get("unit_of_measurement")
+                if unit in HA_TO_UNIT_ARG:
+                    return unit
+        return None
+
+    def _open_meteo_unit(self, requested_unit: str | None) -> str:
+        """
+        Return the unit Open-Meteo is asked for, and so returns its data in.
+
+        Asking for the unit being reported in means single-unit data arrives
+        ready to report and never needs converting.
+        """
+        unit = (
+            requested_unit
+            or self._configured_temperature_unit()
+            or self.hass.config.units.temperature_unit
+        )
+        return unit if unit in HA_TO_UNIT_ARG else UnitOfTemperature.CELSIUS
+
     async def _get_daily_forecast(
         self,
         hass: HomeAssistant,
         entity_id: str,
         target_date: date | None,
+        requested_unit: str | None = None,
     ) -> str:
         """Build the daily forecast data."""
         forecast = await hass.services.async_call(
@@ -312,6 +569,7 @@ class WeatherForecastTool(BaseTool):
         if target_date:
             forecast = self._filter_forecast_by_day(forecast, target_date)
 
+        source_unit = self._entity_temperature_unit(entity_id)
         daily_attributes = [
             WeatherAttribute(key="condition", name="General Condition", formatter=None),
             WeatherAttribute(
@@ -319,16 +577,16 @@ class WeatherForecastTool(BaseTool):
                 name="Chance of Precipitation",
                 formatter=_friendly_precipitation_chance,
             ),
-            WeatherAttribute(
-                key="humidity", name="Humidity", formatter=_format_percent
-            ),
         ]
 
-        unit = hass.config.units.temperature_unit
         output = []
         for day in forecast:
             temperature = _format_temperature_range(
-                day.get("templow"), day["temperature"], unit
+                high=day["temperature"],
+                low=day.get("templow"),
+                source_unit=source_unit,
+                requested_unit=requested_unit,
+                both_units=self._both_units,
             )
             output.append(
                 "\n".join(
@@ -347,6 +605,7 @@ class WeatherForecastTool(BaseTool):
         hass: HomeAssistant,
         entity_id: str,
         target_date: date | None,
+        requested_unit: str | None = None,
     ) -> str:
         """Build the twice daily forecast data."""
         forecast = await hass.services.async_call(
@@ -363,6 +622,7 @@ class WeatherForecastTool(BaseTool):
         if target_date:
             forecast = self._filter_forecast_by_day(forecast, target_date)
 
+        source_unit = self._entity_temperature_unit(entity_id)
         daily_attributes = [
             WeatherAttribute(key="condition", name="General Condition", formatter=None),
             WeatherAttribute(
@@ -370,33 +630,16 @@ class WeatherForecastTool(BaseTool):
                 name="Chance of Precipitation",
                 formatter=_friendly_precipitation_chance,
             ),
-            WeatherAttribute(
-                key="humidity", name="Humidity", formatter=_format_percent
-            ),
         ]
 
-        days = {}
-        for day in forecast:
-            dt = datetime.fromisoformat(day["datetime"]).astimezone()
-            target_date = dt.date()
-            day_night = "day" if day.get("is_daytime", True) else "night"
-            date_str = target_date.strftime("%A %-d %B")
-
-            days[date_str] = days.get(
-                date_str,
-                {
-                    "day": {},
-                    "night": {},
-                },
-            )
-
-            days[date_str][day_night] = day
-
-        unit = hass.config.units.temperature_unit
         output = []
         for day in forecast:
             temperature = _format_temperature_range(
-                day.get("templow"), day["temperature"], unit
+                high=day["temperature"],
+                low=day.get("templow"),
+                source_unit=source_unit,
+                requested_unit=requested_unit,
+                both_units=self._both_units,
             )
             output.append(
                 "\n".join(
@@ -414,6 +657,7 @@ class WeatherForecastTool(BaseTool):
         hass: HomeAssistant,
         entity_id: str,
         target_date: date,
+        requested_unit: str | None = None,
     ) -> str:
         """Build the hourly forecast data."""
         forecast = await hass.services.async_call(
@@ -429,6 +673,7 @@ class WeatherForecastTool(BaseTool):
 
         forecast = self._filter_forecast_by_day(forecast, target_date)
 
+        source_unit = self._entity_temperature_unit(entity_id)
         hourly_attributes = [
             WeatherAttribute(name="General Condition", key="condition", formatter=None),
             WeatherAttribute(
@@ -436,19 +681,21 @@ class WeatherForecastTool(BaseTool):
                 key="precipitation_probability",
                 formatter=_friendly_precipitation_chance,
             ),
-            WeatherAttribute(
-                key="humidity", name="Humidity", formatter=_format_percent
-            ),
         ]
 
-        unit = hass.config.units.temperature_unit
         output = []
         for hour in forecast:
+            temperature = _format_temperature(
+                value=hour["temperature"],
+                source_unit=source_unit,
+                requested_unit=requested_unit,
+                both_units=self._both_units,
+            )
             output.append(
                 "\n".join(
                     [
                         f"- Time: {self._format_time(hour['datetime'])}",
-                        f"  Temperature: {_format_temperature(hour['temperature'], unit)}",
+                        f"  Temperature: {temperature}",
                         *_build_attributes(hourly_attributes, hour),
                     ],
                 ),
@@ -460,24 +707,28 @@ class WeatherForecastTool(BaseTool):
     def _get_current_temperature_sensor_data(
         hass: HomeAssistant,
         temperature_entity_id: str,
+        requested_unit: str | None = None,
+        *,
+        both_units: bool = False,
     ) -> str | None:
         output = []
         # Add current temperature from sensor if provided and this is today's forecast
         sensor_state = hass.states.get(temperature_entity_id)
         if sensor_state and sensor_state.state not in ("unknown", "unavailable"):
             try:
-                current_temp = float(sensor_state.state)
-                unit = hass.config.units.temperature_unit
-                sensor_unit = sensor_state.attributes.get("unit_of_measurement")
-                if sensor_unit == UnitOfTemperature.CELSIUS:
-                    unit = UnitOfTemperature.CELSIUS
-                elif sensor_unit == UnitOfTemperature.FAHRENHEIT:
-                    unit = UnitOfTemperature.FAHRENHEIT
+                raw_unit = sensor_state.attributes.get("unit_of_measurement")
+                source_unit = raw_unit if isinstance(raw_unit, str) else None
+                current_temp = _format_temperature(
+                    value=sensor_state.state,
+                    source_unit=source_unit,
+                    requested_unit=requested_unit,
+                    both_units=both_units,
+                )
                 output.append(
                     "\n".join(
                         [
                             "- Time: current",
-                            f"  Temperature: {_format_temperature(current_temp, unit)}",
+                            f"  Temperature: {current_temp}",
                         ],
                     ),
                 )
@@ -490,285 +741,373 @@ class WeatherForecastTool(BaseTool):
         return "\n".join(output)
 
     @staticmethod
-    def _get_current_conditions(
-        hass: HomeAssistant,
-        entity_id: str | None,
-    ) -> str | None:
-        """Build current conditions from a weather entity's state attributes."""
-        if not entity_id:
+    def _condition_from_code(code: Any) -> str | None:
+        """Translate a WMO weather interpretation code into condition wording."""
+        if code is None:
             return None
-        entity = hass.states.get(entity_id)
-        if entity is None or entity.state in ("unknown", "unavailable"):
+        try:
+            return WMO_CONDITIONS.get(int(code))
+        except (ValueError, TypeError):
             return None
-        data = dict(entity.attributes)
-        data["condition"] = entity.state
-        temp_formatter = _temperature_formatter(hass.config.units.temperature_unit)
-        current_attributes = [
-            WeatherAttribute(key="condition", name="General Condition", formatter=None),
-            WeatherAttribute(
-                key="temperature",
-                name="Temperature",
-                formatter=temp_formatter,
-            ),
-            WeatherAttribute(
-                key="apparent_temperature",
-                name="Feels Like",
-                formatter=temp_formatter,
-            ),
-            WeatherAttribute(
-                key="humidity", name="Humidity", formatter=_format_percent
-            ),
-            WeatherAttribute(
-                key="dew_point", name="Dew Point", formatter=temp_formatter
-            ),
-            WeatherAttribute(
-                key="wind_speed", name="Wind Speed", formatter=lambda v: round(float(v))
-            ),
-            WeatherAttribute(
-                key="wind_gust_speed",
-                name="Wind Gusts",
-                formatter=lambda v: round(float(v)),
-            ),
-            WeatherAttribute(
-                key="pressure", name="Pressure", formatter=lambda v: round(float(v))
-            ),
-        ]
-        lines = _build_attributes(current_attributes, data)
-        if not lines:
-            return None
-        return "\n".join(["- Time: current", *lines])
 
     @staticmethod
-    def _remote_target_date(date_range: str, place_today: date) -> date | None:
-        """Find the target date in the remote place's own calendar."""
-        if date_range == "week":
+    def _format_location_label(place: dict) -> str:
+        """Build a human-readable label for a geocoded place."""
+        name = place.get("name")
+        region = place.get("admin1")
+        country = place.get("country")
+
+        parts = [name]
+        if region and region != name:
+            parts.append(region)
+        if country:
+            parts.append(country)
+
+        return ", ".join(part for part in parts if part)
+
+    @staticmethod
+    def _place_timezone(place: dict) -> tzinfo | None:
+        """Return the timezone a geocoded place reports, when it is usable."""
+        timezone_str = place.get("timezone")
+        if not timezone_str:
             return None
-        if date_range == "today":
-            return place_today
-        if date_range == "tomorrow":
-            return place_today + timedelta(days=1)
-        weekdays = {
-            "monday": 0,
-            "tuesday": 1,
-            "wednesday": 2,
-            "thursday": 3,
-            "friday": 4,
-            "saturday": 5,
-            "sunday": 6,
-        }
-        target_weekday = weekdays.get(date_range)
-        if target_weekday is None:
+
+        try:
+            return ZoneInfo(timezone_str)
+        except (ZoneInfoNotFoundError, ValueError):
+            _LOGGER.debug(
+                "Open-Meteo returned an unusable timezone: %s",
+                timezone_str,
+            )
             return None
-        days_ahead = (target_weekday - place_today.weekday() + 7) % 7
-        return place_today + timedelta(days=days_ahead)
 
-    async def _get_open_meteo_forecast(
-        self,
-        hass: HomeAssistant,
-        location: str,
-        date_range: str,
-    ) -> str:
+    @staticmethod
+    def _format_remote_date(day_date: date, place_tz: tzinfo | None) -> str:
+        """Format a date at the requested location nicely for the LLM."""
+        day_name = day_date.strftime("%A")
+
+        if day_date == datetime.now(place_tz).date():
+            return f"Today ({day_name})"
+
+        return day_name
+
+    def _nearby_place(self, places: list[dict]) -> dict | None:
         """
-        Get current conditions and forecast for another place from Open-Meteo.
+        Return the closest of these places to home, if any is nearby at all.
 
-        Open-Meteo's free API explicitly permits personal home automation use;
-        data is CC BY 4.0, hence the source attribution in the output.
+        Place names repeat across the world, and Open-Meteo ranks its matches
+        largely by population, so a local suburb loses to a distant city of
+        the same name. A match close to this instance is therefore preferred,
+        on the basis that somewhere nearby sharing the name is what was meant.
+        Nothing nearby means the request is for somewhere genuinely distant,
+        where Open-Meteo's own ranking is the better answer. How near counts
+        as nearby is configurable, and leaving it unset turns this off.
         """
-        session = async_get_clientsession(hass)
-
-        async with session.get(
-            "https://geocoding-api.open-meteo.com/v1/search",
-            params={
-                "name": location,
-                "count": 1,
-                "language": "en",
-                "format": "json",
-            },
-        ) as resp:
-            resp.raise_for_status()
-            geo = await resp.json()
-
-        results = geo.get("results") or []
-        if not results:
-            message = f"Could not find a place named '{location}'"
-            raise ForecastRetrievalError(message)
-        place = results[0]
-
-        params: dict[str, Any] = {
-            "latitude": place["latitude"],
-            "longitude": place["longitude"],
-            "current": (
-                "temperature_2m,relative_humidity_2m,apparent_temperature,"
-                "dew_point_2m,weather_code,wind_speed_10m,wind_gusts_10m,"
-                "surface_pressure"
-            ),
-            "hourly": "temperature_2m,precipitation_probability,relative_humidity_2m",
-            "daily": (
-                "weather_code,temperature_2m_max,temperature_2m_min,"
-                "precipitation_probability_max,relative_humidity_2m_mean"
-            ),
-            "timezone": "auto",
-            "forecast_days": 8,
-        }
-        if hass.config.units.temperature_unit != UnitOfTemperature.CELSIUS:
-            params["temperature_unit"] = "fahrenheit"
-            params["wind_speed_unit"] = "mph"
-        unit = (
-            UnitOfTemperature.CELSIUS
-            if hass.config.units.temperature_unit == UnitOfTemperature.CELSIUS
-            else UnitOfTemperature.FAHRENHEIT
+        radius_km = self.config.get(
+            CONF_WEATHER_LOCAL_PLACE_RADIUS,
+            SERVICE_DEFAULTS[CONF_WEATHER_LOCAL_PLACE_RADIUS],
         )
-        temp_formatter = _temperature_formatter(unit)
+        if not radius_km or float(radius_km) <= 0:
+            return None
+        radius_metres = float(radius_km) * 1000
 
-        async with session.get(
-            "https://api.open-meteo.com/v1/forecast",
-            params=params,
-        ) as resp:
-            resp.raise_for_status()
+        home_latitude = self.hass.config.latitude
+        home_longitude = self.hass.config.longitude
+
+        nearby: list[tuple[float, dict]] = []
+        for place in places:
+            latitude = place.get("latitude")
+            longitude = place.get("longitude")
+            if latitude is None or longitude is None:
+                continue
+            metres = location_util.distance(
+                home_latitude,
+                home_longitude,
+                latitude,
+                longitude,
+            )
+            if metres is not None and metres <= radius_metres:
+                nearby.append((metres, place))
+
+        if not nearby:
+            return None
+        return min(nearby, key=lambda candidate: candidate[0])[1]
+
+    async def _geocode_location(self, location: str) -> dict | None:
+        """Resolve a place name to coordinates via Open-Meteo geocoding."""
+        session = async_get_clientsession(self.hass)
+        params = {
+            "name": location,
+            "count": GEOCODING_RESULT_COUNT,
+            "language": "en",
+            "format": "json",
+        }
+
+        async with session.get(OPEN_METEO_GEOCODING_URL, params=params) as resp:
+            if resp.status != HTTPStatus.OK:
+                _LOGGER.warning(
+                    "Open-Meteo geocoding returned a HTTP %s error for '%s'",
+                    resp.status,
+                    location,
+                )
+                return None
             data = await resp.json()
 
-        place_name = ", ".join(
-            part
-            for part in [place.get("name"), place.get("admin1"), place.get("country")]
-            if part
-        )
-        lines = [f"Weather for {place_name} (source: Open-Meteo, CC BY 4.0)"]
+        results = data.get("results") or []
+        if not results:
+            return None
+        return self._nearby_place(results) or results[0]
 
-        current = data.get("current") or {}
-        place_today = (
-            date.fromisoformat(current["time"][:10])
-            if current.get("time")
-            else datetime.now().astimezone().date()
-        )
-        target_date = self._remote_target_date(date_range, place_today)
-
-        if current:
-            current_data = {
-                "condition": WMO_CONDITIONS.get(current.get("weather_code")),
-                "temperature": current.get("temperature_2m"),
-                "apparent_temperature": current.get("apparent_temperature"),
-                "humidity": current.get("relative_humidity_2m"),
-                "dew_point": current.get("dew_point_2m"),
-                "wind_speed": current.get("wind_speed_10m"),
-                "wind_gust_speed": current.get("wind_gusts_10m"),
-                "pressure": current.get("surface_pressure"),
-            }
-            current_attributes = [
-                WeatherAttribute(
-                    key="condition", name="General Condition", formatter=None
-                ),
-                WeatherAttribute(
-                    key="temperature",
-                    name="Temperature",
-                    formatter=temp_formatter,
-                ),
-                WeatherAttribute(
-                    key="apparent_temperature",
-                    name="Feels Like",
-                    formatter=temp_formatter,
-                ),
-                WeatherAttribute(
-                    key="humidity", name="Humidity", formatter=_format_percent
-                ),
-                WeatherAttribute(
-                    key="dew_point",
-                    name="Dew Point",
-                    formatter=temp_formatter,
-                ),
-                WeatherAttribute(
-                    key="wind_speed",
-                    name="Wind Speed",
-                    formatter=lambda v: round(float(v)),
-                ),
-                WeatherAttribute(
-                    key="wind_gust_speed",
-                    name="Wind Gusts",
-                    formatter=lambda v: round(float(v)),
-                ),
-                WeatherAttribute(
-                    key="pressure", name="Pressure", formatter=lambda v: round(float(v))
-                ),
-            ]
-            built = _build_attributes(current_attributes, current_data)
-            if built:
-                lines.append("\n".join(["- Time: current", *built]))
-
+    def _format_remote_daily_forecast(
+        self,
+        data: dict,
+        target_date: date | None,
+        place_tz: tzinfo | None,
+        requested_unit: str | None = None,
+    ) -> str:
+        """Build the daily forecast data for a requested location."""
         daily = data.get("daily") or {}
-        daily_attributes = [
-            WeatherAttribute(key="condition", name="General Condition", formatter=None),
-            WeatherAttribute(
-                key="precipitation_probability",
-                name="Chance of Precipitation",
-                formatter=_friendly_precipitation_chance,
-            ),
-            WeatherAttribute(
-                key="humidity", name="Humidity", formatter=_format_percent
-            ),
-        ]
-        day_count = len(daily.get("time", []))
-        precip_max = daily.get("precipitation_probability_max") or [None] * day_count
-        humidity_mean = daily.get("relative_humidity_2m_mean") or [None] * day_count
-        for i, day_str in enumerate(daily.get("time", [])):
-            if target_date and day_str != target_date.isoformat():
+        times = daily.get("time") or []
+        highs = daily.get("temperature_2m_max") or []
+        lows = daily.get("temperature_2m_min") or []
+        codes = daily.get("weather_code") or []
+        chances = daily.get("precipitation_probability_max") or []
+
+        source_unit = self._open_meteo_unit(requested_unit)
+        daily_attributes = _forecast_attributes()
+
+        output = []
+        for index, day_str in enumerate(times):
+            day_date = date.fromisoformat(day_str)
+            if target_date and day_date != target_date:
                 continue
-            day_data = {
-                "condition": WMO_CONDITIONS.get(daily["weather_code"][i]),
-                "precipitation_probability": precip_max[i],
-                "humidity": humidity_mean[i],
-            }
+
+            high = _at_index(highs, index)
+            if high is None:
+                continue
             temperature = _format_temperature_range(
-                daily["temperature_2m_min"][i],
-                daily["temperature_2m_max"][i],
-                unit,
+                high=high,
+                low=_at_index(lows, index),
+                source_unit=source_unit,
+                requested_unit=requested_unit,
+                both_units=self._both_units,
             )
-            weekday = date.fromisoformat(day_str).strftime("%A")
-            label = (
-                f"Today ({weekday})" if day_str == place_today.isoformat() else weekday
-            )
-            lines.append(
+
+            output.append(
                 "\n".join(
                     [
-                        f"- Date: {label}",
+                        f"- Date: {self._format_remote_date(day_date, place_tz)}",
                         f"  Temperature: {temperature}",
-                        *_build_attributes(daily_attributes, day_data),
+                        *_build_attributes(
+                            daily_attributes,
+                            {
+                                "condition": self._condition_from_code(
+                                    _at_index(codes, index),
+                                ),
+                                "precipitation_probability": _at_index(chances, index),
+                            },
+                        ),
                     ],
                 ),
             )
 
-        if target_date:
-            hourly = data.get("hourly") or {}
-            hour_count = len(hourly.get("time", []))
-            h_precip = hourly.get("precipitation_probability") or [None] * hour_count
-            h_humidity = hourly.get("relative_humidity_2m") or [None] * hour_count
-            hourly_attributes = [
-                WeatherAttribute(
-                    name="Chance of Precipitation",
-                    key="precipitation_probability",
-                    formatter=_friendly_precipitation_chance,
-                ),
-                WeatherAttribute(
-                    key="humidity", name="Humidity", formatter=_format_percent
-                ),
-            ]
-            for i, time_str in enumerate(hourly.get("time", [])):
-                if not time_str.startswith(target_date.isoformat()):
-                    continue
-                hour_data = {
-                    "precipitation_probability": h_precip[i],
-                    "humidity": h_humidity[i],
-                }
-                hour_label = datetime.fromisoformat(time_str).strftime("%-I%p").lower()
-                lines.append(
-                    "\n".join(
-                        [
-                            f"- Time: {hour_label}",
-                            f"  Temperature: {_format_temperature(hourly['temperature_2m'][i], unit)}",
-                            *_build_attributes(hourly_attributes, hour_data),
-                        ],
-                    ),
-                )
+        return "\n".join(output)
 
-        return "\n".join(lines)
+    def _format_remote_hourly_forecast(
+        self,
+        data: dict,
+        target_date: date | None,
+        place_tz: tzinfo | None = None,
+        requested_unit: str | None = None,
+    ) -> str:
+        """Build the hourly forecast data for a requested location."""
+        hourly = data.get("hourly") or {}
+        times = hourly.get("time") or []
+        temperatures = hourly.get("temperature_2m") or []
+        codes = hourly.get("weather_code") or []
+        chances = hourly.get("precipitation_probability") or []
+
+        # Open-Meteo returns a whole day including the hours already gone,
+        # whereas a weather entity only ever forecasts forwards. Elapsed
+        # hours are dropped so that asking about "tonight" cannot be answered
+        # with this morning's data. The hour in progress is kept, being the
+        # period we are currently in. Times are naive and local to the place,
+        # so the comparison is made against its wall clock.
+        now_at_place = datetime.now(place_tz).replace(
+            tzinfo=None,
+            minute=0,
+            second=0,
+            microsecond=0,
+        )
+
+        source_unit = self._open_meteo_unit(requested_unit)
+        hourly_attributes = _forecast_attributes()
+
+        output = []
+        for index, time_str in enumerate(times):
+            # Requested with `timezone=auto`, so these are local to the place
+            # being asked about rather than to this Home Assistant instance.
+            entry_dt = datetime.fromisoformat(time_str)
+            if target_date and entry_dt.date() != target_date:
+                continue
+            if entry_dt < now_at_place:
+                continue
+
+            value = _at_index(temperatures, index)
+            if value is None:
+                continue
+            temperature = _format_temperature(
+                value=value,
+                source_unit=source_unit,
+                requested_unit=requested_unit,
+                both_units=self._both_units,
+            )
+
+            output.append(
+                "\n".join(
+                    [
+                        f"- Time: {entry_dt.strftime('%-I%p').lower()}",
+                        f"  Temperature: {temperature}",
+                        *_build_attributes(
+                            hourly_attributes,
+                            {
+                                "condition": self._condition_from_code(
+                                    _at_index(codes, index),
+                                ),
+                                "precipitation_probability": _at_index(chances, index),
+                            },
+                        ),
+                    ],
+                ),
+            )
+
+        return "\n".join(output)
+
+    def _format_remote_current_weather(
+        self,
+        data: dict,
+        requested_unit: str | None = None,
+    ) -> str | None:
+        """Build the current weather entry for a requested location."""
+        current = data.get("current") or {}
+        value = current.get("temperature_2m")
+        if value is None:
+            return None
+
+        source_unit = self._open_meteo_unit(requested_unit)
+        temperature = _format_temperature(
+            value=value,
+            source_unit=source_unit,
+            requested_unit=requested_unit,
+            both_units=self._both_units,
+        )
+        return "\n".join(
+            [
+                "- Time: current",
+                f"  Temperature: {temperature}",
+                *_build_attributes(
+                    _forecast_attributes(),
+                    {
+                        "condition": self._condition_from_code(
+                            current.get("weather_code"),
+                        ),
+                    },
+                ),
+            ],
+        )
+
+    async def _get_remote_forecast(
+        self,
+        location: str,
+        date_range: str,
+        target_date: date | None,
+        requested_unit: str | None = None,
+    ) -> str | None:
+        """Build the forecast data for a location that has no weather entity."""
+        place = await self._geocode_location(location)
+        if place is None:
+            return None
+
+        latitude = place.get("latitude")
+        longitude = place.get("longitude")
+        if latitude is None or longitude is None:
+            return None
+
+        # The requested day is resolved against the destination's own clock,
+        # where "today" can be a different calendar date than it is here.
+        place_tz = self._place_timezone(place)
+        local_now = datetime.now(place_tz)
+        if place_tz is not None and target_date is not None:
+            target_date = self._find_target_date(date_range, local_now)
+
+        params = {
+            "latitude": latitude,
+            "longitude": longitude,
+            "timezone": "auto",
+            "temperature_unit": HA_TO_UNIT_ARG[self._open_meteo_unit(requested_unit)],
+        }
+
+        # Matches the weather entity behaviour: a specific day is reported
+        # hourly, while the week ahead is reported as daily summaries. Daily
+        # data is always requested so that a day whose hours have all elapsed
+        # can still fall back to its summary, as the entity path does.
+        wants_hourly = date_range != "week" and target_date is not None
+        is_today_at_place = target_date is not None and target_date == local_now.date()
+        if is_today_at_place:
+            params["current"] = "temperature_2m,weather_code"
+        if wants_hourly:
+            params["hourly"] = "temperature_2m,weather_code,precipitation_probability"
+        params["daily"] = (
+            "temperature_2m_max,temperature_2m_min,"
+            "weather_code,precipitation_probability_max"
+        )
+
+        session = async_get_clientsession(self.hass)
+        async with session.get(OPEN_METEO_FORECAST_URL, params=params) as resp:
+            if resp.status != HTTPStatus.OK:
+                _LOGGER.error(
+                    "Open-Meteo forecast returned a HTTP %s error for '%s'",
+                    resp.status,
+                    location,
+                )
+                raise ForecastRetrievalError
+            data = await resp.json()
+
+        forecast = ""
+        if wants_hourly:
+            forecast = self._format_remote_hourly_forecast(
+                data,
+                target_date,
+                place_tz,
+                requested_unit,
+            )
+        if not forecast:
+            forecast = self._format_remote_daily_forecast(
+                data,
+                target_date,
+                place_tz,
+                requested_unit,
+            )
+        if is_today_at_place:
+            current_weather = self._format_remote_current_weather(
+                data,
+                requested_unit,
+            )
+            if current_weather:
+                forecast = (
+                    f"{current_weather}\n{forecast}" if forecast else current_weather
+                )
+        if not forecast:
+            return None
+
+        header = f"Weather for {self._format_location_label(place)}"
+        if place_tz is not None:
+            local_time_label = (
+                f"{local_now.strftime('%A')}, {local_now.strftime('%-I:%M%p').lower()}"
+            )
+            header = f"{header} (local time: {local_time_label})"
+
+        return f"{header}:\n{forecast}"
 
     async def async_call(
         self,
@@ -780,26 +1119,37 @@ class WeatherForecastTool(BaseTool):
         config_data = self.config
 
         date_range = tool_input.tool_args.get("range", "week").lower()
-        _LOGGER.info("Weather forecast for the period: %s", date_range)
-
         location = tool_input.tool_args.get("location")
-        if location:
-            try:
-                return ToolResult(
-                    data={
-                        "result": await self._get_open_meteo_forecast(
-                            hass, location, date_range
-                        )
-                    }
-                )
-            except Exception as e:
-                _LOGGER.exception(msg="Open-Meteo weather lookup encountered an error")
-                return ToolResult(
-                    data={"error": f"Error retrieving weather for {location}: {e!s}"},
-                    error=True,
-                )
+        unit_arg = tool_input.tool_args.get("unit")
+        # Left as None unless the LLM asked for a unit, in which case the
+        # forecast is converted into it and reported with its symbol.
+        requested_unit = UNIT_ARG_TO_HA.get(unit_arg.lower()) if unit_arg else None
+        _LOGGER.info(
+            "Weather forecast for the period: %s (location: %s, unit: %s)",
+            date_range,
+            location or "local",
+            requested_unit or "as configured",
+        )
 
         try:
+            # A weather entity cannot exist for every arbitrary place a user
+            # might ask about, so a named location is served by Open-Meteo.
+            if location:
+                remote_forecast = await self._get_remote_forecast(
+                    location,
+                    date_range,
+                    self._find_target_date(date_range),
+                    requested_unit,
+                )
+                if not remote_forecast:
+                    return ToolResult(
+                        data={
+                            "error": f"Could not find weather data for '{location}'",
+                        },
+                        error=True,
+                    )
+                return ToolResult(data={"result": remote_forecast})
+
             hourly_entity_id = config_data.get(CONF_HOURLY_WEATHER_ENTITY)
             daily_entity_id = config_data.get(CONF_DAILY_WEATHER_ENTITY)
             current_temperature_entity_id = config_data.get(
@@ -814,6 +1164,7 @@ class WeatherForecastTool(BaseTool):
                     hass,
                     hourly_entity_id,
                     target_date,
+                    requested_unit,
                 )
 
             if not forecast and daily_entity_id:
@@ -824,12 +1175,14 @@ class WeatherForecastTool(BaseTool):
                         hass,
                         daily_entity_id,
                         target_date,
+                        requested_unit,
                     )
                 else:
                     forecast = await self._get_daily_forecast(
                         hass,
                         daily_entity_id,
                         target_date,
+                        requested_unit,
                     )
 
             if (
@@ -840,14 +1193,16 @@ class WeatherForecastTool(BaseTool):
                 current_temperature_data = self._get_current_temperature_sensor_data(
                     hass,
                     current_temperature_entity_id,
+                    requested_unit,
+                    both_units=self._both_units,
                 )
                 if current_temperature_data:
                     forecast = current_temperature_data + "\n" + forecast
 
             if forecast and target_date == datetime.now().astimezone().date():
                 current_conditions = self._get_current_conditions(
-                    hass,
                     daily_entity_id or hourly_entity_id,
+                    requested_unit,
                 )
                 if current_conditions:
                     forecast = current_conditions + "\n" + forecast

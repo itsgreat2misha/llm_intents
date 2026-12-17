@@ -15,6 +15,7 @@ from custom_components.llm_intents.config_flow import (
     STEP_GOOGLE_PLACES,
     STEP_GOOGLE_ROUTES,
     STEP_HOME_CONTROL,
+    STEP_KEENABLE,
     STEP_OPENSTREETMAP_PLACES,
     STEP_SEARXNG,
     STEP_TAVILY,
@@ -28,6 +29,7 @@ from custom_components.llm_intents.config_flow import (
     get_google_places_schema,
     get_google_routes_schema,
     get_home_control_schema,
+    get_keenable_schema,
     get_next_step,
     get_openstreetmap_places_schema,
     get_searxng_schema,
@@ -45,6 +47,7 @@ from custom_components.llm_intents.const import (
     CONF_SEARCH_PROVIDER,
     CONF_SEARCH_PROVIDER_BRAVE,
     CONF_SEARCH_PROVIDER_BRAVE_LLM,
+    CONF_SEARCH_PROVIDER_KEENABLE,
     CONF_SEARCH_PROVIDER_SEARXNG,
     CONF_SEARCH_PROVIDER_TAVILY,
     CONF_WEATHER_ENABLED,
@@ -91,6 +94,12 @@ class TestGetNextStepInitialConfigOrder:
                 STEP_USER,
                 {CONF_SEARCH_PROVIDER: CONF_SEARCH_PROVIDER_TAVILY},
                 (STEP_TAVILY, get_tavily_schema),
+            ),
+            # Keenable search provider
+            (
+                STEP_USER,
+                {CONF_SEARCH_PROVIDER: CONF_SEARCH_PROVIDER_KEENABLE},
+                (STEP_KEENABLE, get_keenable_schema),
             ),
             # Google Places provider selected
             (

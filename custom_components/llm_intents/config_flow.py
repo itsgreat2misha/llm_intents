@@ -74,6 +74,8 @@ from .const import (
     CONF_HOME_CONTROL_ENABLED,
     CONF_HOME_CONTROL_PROMPT_TEMPLATE,
     CONF_HOURLY_WEATHER_ENTITY,
+    CONF_KEENABLE_API_KEY,
+    CONF_KEENABLE_NUM_RESULTS,
     CONF_OPENSTREETMAP_PLACES_LATITUDE,
     CONF_OPENSTREETMAP_PLACES_LONGITUDE,
     CONF_OPENSTREETMAP_PLACES_NUM_RESULTS,
@@ -85,6 +87,7 @@ from .const import (
     CONF_SEARCH_PROVIDER,
     CONF_SEARCH_PROVIDER_BRAVE,
     CONF_SEARCH_PROVIDER_BRAVE_LLM,
+    CONF_SEARCH_PROVIDER_KEENABLE,
     CONF_SEARCH_PROVIDER_SEARXNG,
     CONF_SEARCH_PROVIDER_TAVILY,
     CONF_SEARCH_PROVIDERS,
@@ -101,7 +104,9 @@ from .const import (
     CONF_TAVILY_SEARCH_DEPTH,
     CONF_TAVILY_SEARCH_DEPTHS,
     CONF_UNIT_CONVERTER_ENABLED,
+    CONF_WEATHER_BOTH_UNITS,
     CONF_WEATHER_ENABLED,
+    CONF_WEATHER_LOCAL_PLACE_RADIUS,
     CONF_WEATHER_TEMPERATURE_SENSOR,
     CONF_WIKIPEDIA_ENABLED,
     CONF_WIKIPEDIA_NUM_RESULTS,
@@ -109,6 +114,7 @@ from .const import (
     DOMAIN,
     PROVIDER_BRAVE,
     PROVIDER_GOOGLE,
+    PROVIDER_KEENABLE,
     PROVIDER_TAVILY,
     SERVICE_DEFAULTS,
 )
@@ -125,6 +131,7 @@ STEP_BRAVE = "brave"
 STEP_BRAVE_LLM = "brave_llm"
 STEP_SEARXNG = "searxng"
 STEP_TAVILY = "tavily"
+STEP_KEENABLE = "keenable"
 STEP_GOOGLE_API_KEY = "google_api_key"
 STEP_GOOGLE_PLACES = "google_places"
 STEP_OPENSTREETMAP_PLACES = "openstreetmap_places"
@@ -202,6 +209,7 @@ def expand_config_for_schema(config: dict) -> dict:
     result[CONF_GOOGLE_API_KEY] = provider_keys.get(PROVIDER_GOOGLE, "")
     result[CONF_BRAVE_API_KEY] = provider_keys.get(PROVIDER_BRAVE, "")
     result[CONF_TAVILY_API_KEY] = provider_keys.get(PROVIDER_TAVILY, "")
+    result[CONF_KEENABLE_API_KEY] = provider_keys.get(PROVIDER_KEENABLE, "")
     return result
 
 
@@ -215,6 +223,8 @@ def merge_provider_api_keys_from_input(config_data: dict, user_input: dict) -> N
         provider_keys[PROVIDER_GOOGLE] = user_input[CONF_GOOGLE_API_KEY]
     if CONF_TAVILY_API_KEY in user_input:
         provider_keys[PROVIDER_TAVILY] = user_input[CONF_TAVILY_API_KEY]
+    if CONF_KEENABLE_API_KEY in user_input:
+        provider_keys[PROVIDER_KEENABLE] = user_input[CONF_KEENABLE_API_KEY]
 
     if PROVIDER_BRAVE not in provider_keys and config_data.get(CONF_BRAVE_API_KEY):
         provider_keys[PROVIDER_BRAVE] = config_data[CONF_BRAVE_API_KEY]
@@ -224,6 +234,7 @@ def merge_provider_api_keys_from_input(config_data: dict, user_input: dict) -> N
     config_data.pop(CONF_BRAVE_API_KEY, None)
     config_data.pop(CONF_GOOGLE_API_KEY, None)
     config_data.pop(CONF_TAVILY_API_KEY, None)
+    config_data.pop(CONF_KEENABLE_API_KEY, None)
 
 
 async def get_brave_schema(
@@ -359,6 +370,30 @@ async def get_searxng_schema(hass: HomeAssistant) -> vol.Schema:
                 NumberSelectorConfig(
                     min=1,
                     max=20,
+                    step=1,
+                    mode=NumberSelectorMode.SLIDER,
+                    unit_of_measurement="Results",
+                ),
+            ),
+        },
+    )
+
+
+async def get_keenable_schema(hass: HomeAssistant) -> vol.Schema:
+    """Return the schema for optional Keenable web search configuration."""
+    return vol.Schema(
+        {
+            vol.Optional(
+                CONF_KEENABLE_API_KEY,
+                default="",
+            ): str,
+            vol.Required(
+                CONF_KEENABLE_NUM_RESULTS,
+                default=SERVICE_DEFAULTS.get(CONF_KEENABLE_NUM_RESULTS),
+            ): NumberSelector(
+                NumberSelectorConfig(
+                    min=1,
+                    max=10,
                     step=1,
                     mode=NumberSelectorMode.SLIDER,
                     unit_of_measurement="Results",
@@ -679,6 +714,26 @@ async def get_weather_schema(hass: HomeAssistant) -> vol.Schema:
                     include_entities=temperature_sensors,
                 ),
             ),
+            vol.Optional(
+                CONF_WEATHER_LOCAL_PLACE_RADIUS,
+                description={
+                    "suggested_value": SERVICE_DEFAULTS.get(
+                        CONF_WEATHER_LOCAL_PLACE_RADIUS,
+                    ),
+                },
+            ): NullableNumberSelector(
+                NumberSelectorConfig(
+                    min=1,
+                    max=20000,
+                    step=1,
+                    mode=NumberSelectorMode.BOX,
+                    unit_of_measurement="km",
+                ),
+            ),
+            vol.Optional(
+                CONF_WEATHER_BOTH_UNITS,
+                default=SERVICE_DEFAULTS.get(CONF_WEATHER_BOTH_UNITS),
+            ): bool,
         },
     )
 
@@ -772,6 +827,10 @@ SEARCH_STEP_ORDER = {
     STEP_TAVILY: [
         lambda data: data.get(CONF_SEARCH_PROVIDER) == CONF_SEARCH_PROVIDER_TAVILY,
         get_tavily_schema,
+    ],
+    STEP_KEENABLE: [
+        lambda data: data.get(CONF_SEARCH_PROVIDER) == CONF_SEARCH_PROVIDER_KEENABLE,
+        get_keenable_schema,
     ],
     STEP_GOOGLE_API_KEY: [
         lambda data: (
@@ -948,6 +1007,13 @@ class LlmIntentsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Handle Tavily configuration step."""
         return await self.handle_step(STEP_TAVILY, user_input)
 
+    async def async_step_keenable(
+        self,
+        user_input: dict[str, Any] | None = None,
+    ) -> FlowResult:
+        """Handle Keenable configuration step."""
+        return await self.handle_step(STEP_KEENABLE, user_input)
+
     async def async_step_google_api_key(
         self,
         user_input: dict[str, Any] | None = None,
@@ -988,6 +1054,8 @@ class LlmIntentsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         user_input: dict[str, Any] | None = None,
     ) -> FlowResult:
         """Handle Weather configuration step."""
+        if user_input is not None:
+            self.config_data[CONF_WEATHER_LOCAL_PLACE_RADIUS] = None
         return await self.handle_step(STEP_WEATHER, user_input)
 
     async def async_step_basic_utilities(
@@ -1238,6 +1306,13 @@ class LlmIntentsOptionsFlow(config_entries.OptionsFlowWithReload):
 
         return await self.handle_step(STEP_TAVILY, user_input)
 
+    async def async_step_keenable(
+        self,
+        user_input: dict[str, Any] | None = None,
+    ) -> FlowResult:
+        """Handle Keenable configuration step in options flow."""
+        return await self.handle_step(STEP_KEENABLE, user_input)
+
     async def async_step_google_api_key(
         self,
         user_input: dict[str, Any] | None = None,
@@ -1342,6 +1417,7 @@ class LlmIntentsOptionsFlow(config_entries.OptionsFlowWithReload):
             # Without a selection our dict will not contain a value for this, so lets just clear it here and itll be updated in .handle_step by existing logic if a value exists
             self.config_data[CONF_HOURLY_WEATHER_ENTITY] = None
             self.config_data[CONF_WEATHER_TEMPERATURE_SENSOR] = None
+            self.config_data[CONF_WEATHER_LOCAL_PLACE_RADIUS] = None
         return await self.handle_step(STEP_WEATHER, user_input)
 
     async def async_step_home_control(

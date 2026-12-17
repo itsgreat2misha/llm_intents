@@ -23,6 +23,7 @@ from .const import (
     CONF_PLACES_PROVIDER_GOOGLE,
     CONF_PLACES_PROVIDER_OPENSTREETMAP,
     CONF_SEARCH_PROVIDER_BRAVE_LLM,
+    CONF_SEARCH_PROVIDER_KEENABLE,
     CONF_SEARCH_PROVIDER_SEARXNG,
     CONF_SEARCH_PROVIDER_TAVILY,
     CONF_UNIT_CONVERTER_ENABLED,
@@ -41,6 +42,7 @@ from .date_info import DateInfoTool
 from .google_places import FindPlacesTool
 from .google_routes import GetRouteTool
 from .home_control import HomeControlAPI
+from .keenable_search import KeenableSearchTool
 from .openstreetmap_places import OpenStreetMapPlacesTool
 from .play_media import PlayVideoTool
 from .searxng_search import SearXngSearchTool
@@ -68,6 +70,10 @@ SEARCH_CONF_ENABLED_MAP = [
     (
         lambda data: data.get(CONF_SEARCH_PROVIDER) == CONF_SEARCH_PROVIDER_TAVILY,
         TavilySearchTool,
+    ),
+    (
+        lambda data: data.get(CONF_SEARCH_PROVIDER) == CONF_SEARCH_PROVIDER_KEENABLE,
+        KeenableSearchTool,
     ),
     (
         lambda data: data.get(CONF_PLACES_PROVIDER) == CONF_PLACES_PROVIDER_GOOGLE,

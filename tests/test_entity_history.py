@@ -1127,6 +1127,8 @@ async def test_async_call_without_threshold_has_no_threshold_stats(
         MagicMock(),
     )
     assert "threshold_duration" not in result.data["stats"]
+
+
 # Unit tests — _deduplicate_consecutive
 # ---------------------------------------------------------------------------
 
